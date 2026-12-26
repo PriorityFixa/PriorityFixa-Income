@@ -6,6 +6,11 @@ on:
       - main
 
   workflow_dispatch:
+    inputs:
+      deploy_api:
+        description: "Also replace the live payment API with worker/index.js"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -62,6 +67,10 @@ jobs:
   # ==========================================
   deploy-worker:
     name: Deploy Cloudflare Worker
+    # Never on a push: wrangler.toml does not list the settings kept in Cloudflare
+    # (MPESA_BASE_URL, ALLOWED_ORIGIN...), so deploying could remove them from the live
+    # payment API. Add them first, then run by hand with "deploy_api" ticked.
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy_api
     runs-on: ubuntu-latest
 
     steps:
