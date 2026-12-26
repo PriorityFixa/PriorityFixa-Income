@@ -19,6 +19,8 @@
  * - MPESA_CONSUMER_SECRET
  * - MPESA_SHORTCODE
  * - MPESA_PASSKEY
+ * - CALLBACK_SECRET (any long random text; proves a payment
+ *   message really came from the address we gave Safaricom)
  *
  * ============================================================
  */
@@ -125,6 +127,54 @@ function createMpesaPassword(shortcode, passkey, timestamp) {
 
 
 /* ============================================================
+   PRIVACY AND ACCESS HELPERS
+   ============================================================ */
+
+// Anyone who knows an order number can check its payment, so it must
+// not be guessable. (It used to be the time the order was made.)
+function createOrderId() {
+    const bytes = crypto.getRandomValues(new Uint8Array(12));
+
+    return "ORD-" + [...bytes]
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("")
+        .toUpperCase();
+}
+
+function safeEqual(a, b) {
+    a = String(a);
+    b = String(b);
+
+    if (a.length !== b.length) {
+        return false;
+    }
+
+    let diff = 0;
+
+    for (let i = 0; i < a.length; i++) {
+        diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+    }
+
+    return diff === 0;
+}
+
+// What the checkout page needs, without the customer's name, phone,
+// email or location.
+function publicPayment(payment) {
+    if (!payment) {
+        return null;
+    }
+
+    return {
+        status: payment.status,
+        amount: payment.amount,
+        mpesaReceiptNumber: payment.mpesaReceiptNumber || null,
+        resultDescription: payment.resultDescription || null,
+    };
+}
+
+
+/* ============================================================
    MAIN WORKER
    ============================================================ */
 
@@ -171,127 +221,6 @@ export default {
 
 
         /* ======================================================
-           DEBUG: KV BINDINGS
-           ====================================================== */
-
-        if (
-            url.pathname === "/debug/bindings" &&
-            request.method === "GET"
-        ) {
-            return jsonResponse({
-                success: true,
-                worker: "priorityfixa-income-api",
-                ordersKV: !!env.ORDERS_KV,
-                paymentsKV: !!env.PAYMENTS_KV,
-            });
-        }
-
-
-        /* ======================================================
-           DEBUG: CALLBACK STATUS
-           ====================================================== */
-
-        if (
-            url.pathname === "/debug/callback" &&
-            request.method === "GET"
-        ) {
-            try {
-
-                const lastCallback =
-                    await env.PAYMENTS_KV.get(
-                        "DEBUG:LAST_CALLBACK",
-                        "json"
-                    );
-
-                const lastSuccess =
-                    await env.PAYMENTS_KV.get(
-                        "DEBUG:LAST_CALLBACK_SUCCESS",
-                        "json"
-                    );
-
-                const lastError =
-                    await env.PAYMENTS_KV.get(
-                        "DEBUG:LAST_CALLBACK_ERROR",
-                        "json"
-                    );
-
-                return jsonResponse({
-                    success: true,
-                    lastCallback,
-                    lastSuccess,
-                    lastError,
-                });
-
-            } catch (error) {
-
-                console.error(
-                    "Debug callback endpoint error:",
-                    error
-                );
-
-                return jsonResponse({
-                    success: false,
-                    error: error.message,
-                }, 500);
-            }
-        }
-
-
-        /* ======================================================
-           DEBUG: ORDER
-           ====================================================== */
-
-        if (
-            url.pathname === "/debug/order" &&
-            request.method === "GET"
-        ) {
-
-            const orderId =
-                url.searchParams.get("orderId");
-
-            if (!orderId) {
-                return jsonResponse({
-                    success: false,
-                    error: "Missing orderId.",
-                }, 400);
-            }
-
-            try {
-
-                const order =
-                    await env.ORDERS_KV.get(
-                        `ORDER:${orderId}`,
-                        "json"
-                    );
-
-                const payment =
-                    await env.PAYMENTS_KV.get(
-                        `ORDER_PAYMENT:${orderId}`,
-                        "json"
-                    );
-
-                return jsonResponse({
-                    success: true,
-                    order,
-                    payment,
-                });
-
-            } catch (error) {
-
-                console.error(
-                    "Debug order error:",
-                    error
-                );
-
-                return jsonResponse({
-                    success: false,
-                    error: error.message,
-                }, 500);
-            }
-        }
-
-
-        /* ======================================================
            POST /orders
            CREATE ORDER
            ====================================================== */
@@ -304,8 +233,6 @@ export default {
             try {
 
                 const body = await request.json();
-
-                console.log("Create order request:", body);
 
 
                 /* ------------------------------------------------
@@ -396,7 +323,7 @@ export default {
                    ------------------------------------------------ */
 
                 const orderId =
-                    `ORD-${Date.now()}`;
+                    createOrderId();
 
 
                 const now =
@@ -494,11 +421,6 @@ export default {
 
                 const body = await request.json();
 
-                console.log(
-                    "M-Pesa payment request:",
-                    body
-                );
-
 
                 /* ------------------------------------------------
                    VALIDATE REQUEST
@@ -590,7 +512,8 @@ export default {
                     !env.MPESA_CONSUMER_KEY ||
                     !env.MPESA_CONSUMER_SECRET ||
                     !env.MPESA_SHORTCODE ||
-                    !env.MPESA_PASSKEY
+                    !env.MPESA_PASSKEY ||
+                    !env.CALLBACK_SECRET
                 ) {
 
                     console.error(
@@ -699,7 +622,7 @@ export default {
 
 
                 const callbackUrl =
-                    `${url.origin}/mpesa/callback`;
+                    `${url.origin}/mpesa/callback?key=${encodeURIComponent(env.CALLBACK_SECRET)}`;
 
 
                 const stkPayload = {
@@ -737,20 +660,6 @@ export default {
                     TransactionDesc:
                         `PriorityFixa order ${orderId}`,
                 };
-
-
-                console.log(
-                    "M-Pesa STK callback URL:",
-                    callbackUrl
-                );
-
-                console.log(
-                    "M-Pesa STK request:",
-                    {
-                        ...stkPayload,
-                        Password: "[HIDDEN]",
-                    }
-                );
 
 
                 const stkResponse =
@@ -991,6 +900,22 @@ export default {
             request.method === "POST"
         ) {
 
+            // Without this check anyone could mark an order as paid.
+            if (
+                !env.CALLBACK_SECRET ||
+                !safeEqual(
+                    url.searchParams.get("key") || "",
+                    env.CALLBACK_SECRET
+                )
+            ) {
+                console.warn("Payment message with a wrong key ignored.");
+
+                return jsonResponse({
+                    ResultCode: 0,
+                    ResultDesc: "Accepted",
+                });
+            }
+
             try {
 
                 console.log(
@@ -1014,12 +939,6 @@ export default {
                     await request.json();
 
 
-                console.log(
-                    "Raw callback received:",
-                    JSON.stringify(callbackBody)
-                );
-
-
                 /* ------------------------------------------------
                    EXTRACT STK CALLBACK
                    ------------------------------------------------ */
@@ -1033,25 +952,6 @@ export default {
                     console.error(
                         "Invalid M-Pesa callback structure."
                     );
-
-
-                    await env.PAYMENTS_KV.put(
-
-                        "DEBUG:LAST_CALLBACK_ERROR",
-
-                        JSON.stringify({
-
-                            receivedAt:
-                                new Date().toISOString(),
-
-                            error:
-                                "Invalid M-Pesa callback structure.",
-
-                            callbackBody,
-                        })
-                    );
-
-
                     return jsonResponse({
 
                         ResultCode: 0,
@@ -1097,34 +997,6 @@ export default {
                         resultDescription,
                     }
                 );
-
-
-                /* =================================================
-                   SAVE CALLBACK DIAGNOSTIC
-                   ================================================= */
-
-                await env.PAYMENTS_KV.put(
-
-                    "DEBUG:LAST_CALLBACK",
-
-                    JSON.stringify({
-
-                        receivedAt:
-                            new Date().toISOString(),
-
-                        checkoutRequestId,
-
-                        merchantRequestId,
-
-                        resultCode,
-
-                        resultDescription,
-
-                        stkCallback,
-                    })
-                );
-
-
                 /* ------------------------------------------------
                    CHECK CHECKOUT REQUEST ID
                    ------------------------------------------------ */
@@ -1134,29 +1006,6 @@ export default {
                     console.error(
                         "Callback does not contain CheckoutRequestID."
                     );
-
-
-                    await env.PAYMENTS_KV.put(
-
-                        "DEBUG:LAST_CALLBACK_ERROR",
-
-                        JSON.stringify({
-
-                            receivedAt:
-                                new Date().toISOString(),
-
-                            error:
-                                "Missing CheckoutRequestID.",
-
-                            resultCode,
-
-                            resultDescription,
-
-                            stkCallback,
-                        })
-                    );
-
-
                     return jsonResponse({
 
                         ResultCode: 0,
@@ -1193,32 +1042,6 @@ export default {
                         "No order mapping found for callback:",
                         checkoutRequestId
                     );
-
-
-                    await env.PAYMENTS_KV.put(
-
-                        "DEBUG:LAST_CALLBACK_ERROR",
-
-                        JSON.stringify({
-
-                            receivedAt:
-                                new Date().toISOString(),
-
-                            error:
-                                "No order mapping found.",
-
-                            checkoutRequestId,
-
-                            merchantRequestId,
-
-                            resultCode,
-
-                            resultDescription,
-
-                        })
-                    );
-
-
                     /*
                      * We still acknowledge the callback so
                      * Safaricom does not keep retrying indefinitely.
@@ -1264,34 +1087,6 @@ export default {
                         "Order not found:",
                         orderId
                     );
-
-
-                    await env.PAYMENTS_KV.put(
-
-                        "DEBUG:LAST_CALLBACK_ERROR",
-
-                        JSON.stringify({
-
-                            receivedAt:
-                                new Date().toISOString(),
-
-                            error:
-                                "Order not found.",
-
-                            orderId,
-
-                            checkoutRequestId,
-
-                            merchantRequestId,
-
-                            resultCode,
-
-                            resultDescription,
-
-                        })
-                    );
-
-
                     return jsonResponse({
 
                         ResultCode: 0,
@@ -1393,12 +1188,6 @@ export default {
                     }
 
 
-                    console.log(
-                        "Callback metadata:",
-                        metadata
-                    );
-
-
                     /* ---------------------------------------------
                        UPDATE PAYMENT
                        --------------------------------------------- */
@@ -1472,43 +1261,6 @@ export default {
 
                         JSON.stringify(order)
                     );
-
-
-                    /* ---------------------------------------------
-                       SAVE SUCCESS DIAGNOSTIC
-                       --------------------------------------------- */
-
-                    await env.PAYMENTS_KV.put(
-
-                        "DEBUG:LAST_CALLBACK_SUCCESS",
-
-                        JSON.stringify({
-
-                            processedAt:
-                                new Date().toISOString(),
-
-                            orderId,
-
-                            checkoutRequestId,
-
-                            merchantRequestId,
-
-                            resultCode,
-
-                            resultDescription,
-
-                            paymentStatus:
-                                payment.status,
-
-                            orderStatus:
-                                order.status,
-
-                            mpesaReceiptNumber:
-                                payment.mpesaReceiptNumber,
-                        })
-                    );
-
-
                     console.log(
                         "Payment and order updated successfully."
                     );
@@ -1586,42 +1338,6 @@ export default {
 
                         JSON.stringify(order)
                     );
-
-
-                    /* ---------------------------------------------
-                       SAVE FAILURE DIAGNOSTIC
-                       --------------------------------------------- */
-
-                    await env.PAYMENTS_KV.put(
-
-                        "DEBUG:LAST_CALLBACK_ERROR",
-
-                        JSON.stringify({
-
-                            processedAt:
-                                new Date().toISOString(),
-
-                            error:
-                                "M-Pesa payment failed or was cancelled.",
-
-                            orderId,
-
-                            checkoutRequestId,
-
-                            merchantRequestId,
-
-                            resultCode,
-
-                            resultDescription,
-
-                            paymentStatus:
-                                payment.status,
-
-                            orderStatus:
-                                order.status,
-
-                        })
-                    );
                 }
 
 
@@ -1660,39 +1376,6 @@ export default {
                 console.error(
                     "=================================================="
                 );
-
-
-                /* ------------------------------------------------
-                   SAVE ERROR TO KV
-                   ------------------------------------------------ */
-
-                try {
-
-                    await env.PAYMENTS_KV.put(
-
-                        "DEBUG:LAST_CALLBACK_ERROR",
-
-                        JSON.stringify({
-
-                            receivedAt:
-                                new Date().toISOString(),
-
-                            error:
-                                error.message,
-
-                            stack:
-                                error.stack ||
-                                null,
-                        })
-                    );
-
-                } catch (kvError) {
-
-                    console.error(
-                        "Could not save callback error to KV:",
-                        kvError
-                    );
-                }
 
 
                 /*
@@ -1793,9 +1476,8 @@ export default {
                     paymentStatus:
                         order.paymentStatus,
 
-                    order,
-
-                    payment,
+                    payment:
+                        publicPayment(payment),
 
                 });
 

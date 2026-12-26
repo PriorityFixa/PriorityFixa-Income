@@ -6,6 +6,11 @@ on:
       - main
 
   workflow_dispatch:
+    inputs:
+      deploy_api:
+        description: "Also replace the live payment API with worker/index.js"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -62,6 +67,10 @@ jobs:
   # ==========================================
   deploy-worker:
     name: Deploy Cloudflare Worker
+    # The live API is newer than worker/index.js (the packages use routes such as
+    # /catalogue that are not in this file). Deploying on every push would replace
+    # it, so this runs only when "deploy_api" is ticked in a manual run.
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy_api
     runs-on: ubuntu-latest
 
     steps:
