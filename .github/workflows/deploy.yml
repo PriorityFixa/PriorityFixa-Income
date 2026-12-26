@@ -67,9 +67,9 @@ jobs:
   # ==========================================
   deploy-worker:
     name: Deploy Cloudflare Worker
-    # The live API is newer than worker/index.js (the packages use routes such as
-    # /catalogue that are not in this file). Deploying on every push would replace
-    # it, so this runs only when "deploy_api" is ticked in a manual run.
+    # Never on a push: wrangler.toml does not list the settings kept in Cloudflare
+    # (MPESA_BASE_URL, ALLOWED_ORIGIN...), so deploying could remove them from the live
+    # payment API. Add them first, then run by hand with "deploy_api" ticked.
     if: github.event_name == 'workflow_dispatch' && inputs.deploy_api
     runs-on: ubuntu-latest
 
