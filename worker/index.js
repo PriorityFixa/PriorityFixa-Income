@@ -40,6 +40,9 @@
    M-Pesa not responding (2026-12-24): if Safaricom sends back a web page instead of data, the customer
    sees a clear message, and Safaricom's reply is kept in the activity log ("prompt_unclear"). Sign-in
    and status checks are tried a second time. The payment prompt never is, so nobody is asked twice.
+   Seats (2026-12-29): the SeatGuard below counts seats one buyer at a time, so an event can't be oversold.
+   Seats are held for HOLD_MS when the M-Pesa prompt is requested, kept when it is paid, and freed when it
+   fails. Needs the SEAT_GUARD binding in wrangler.toml; without it seats are counted the old way.
    Attempt limits (per device/IP, per minute; edit LIMITS below):
    - 5 wrong admin codes, then the dashboard is locked for that device for the rest of the minute.
    - 20 student lookups or fee orders.
@@ -113,6 +116,7 @@ const SAMPLE_STUDENTS = {
 
 const MAX_QTY = 20;
 const MAX_EVENTS = 100;            // owner-added events kept in KV
+const HOLD_MS = 10 * 60000;        // seats are held this long while someone is paying
 const PROMPT_WAIT_MS = 60000;      // one M-Pesa prompt per phone at a time
 const POLL_MARK_AFTER_MS = 30000;
 const CLAIM_SETTLE_MS = 1000;  // the status check records a payment only if the callback is this late
@@ -121,6 +125,55 @@ const KNOWN_FAILURE_CODES = new Set([1, 1032, 1037, 1025, 2001, 1001]);
 const LIMITS = { admin: 5, students: 20, prompts: 5 };   // attempts per device per minute
 const TOO_MANY = "Too many attempts. Wait a minute and try again.";
 const NO_STUDENT = "No student matches that admission number and first name.";
+
+/* Counts the seats of one ticket type. Cloudflare runs one SeatGuard per ticket type and gives it one
+   request at a time, so two buyers can't both take the last seat. Only storage is awaited after the
+   request has been read: that is what keeps each step whole. */
+export class SeatGuard {
+    constructor(state) { this.storage = state.storage; }
+
+    async fetch(request) {
+        const { action, orderId, quantity, seats, soldBefore } = await request.json();
+        const now = Date.now();
+        let sold = await this.storage.get("sold");
+        if (sold === undefined) {   // first use: start from the count kept in KV until now
+            sold = Number(soldBefore) || 0;
+            await this.storage.put("sold", sold);
+        }
+        const holds = (await this.storage.get("holds")) || {};
+        for (const id of Object.keys(holds)) if (holds[id].until <= now) delete holds[id];
+        const held = () => Object.values(holds).reduce((n, h) => n + h.quantity, 0);
+
+        if (action === "hold") {
+            const mine = holds[orderId];
+            delete holds[orderId];
+            const left = Math.max(0, seats - sold - held());
+            if (quantity > left) {
+                if (mine) holds[orderId] = mine;
+                return Response.json({ ok: false, left });
+            }
+            holds[orderId] = { quantity, until: now + HOLD_MS };
+            await this.storage.put("holds", holds);
+            return Response.json({ ok: true });
+        }
+        if (action === "release") {
+            delete holds[orderId];
+            await this.storage.put("holds", holds);
+            return Response.json({ ok: true });
+        }
+        if (action === "sell") {
+            // The buyer has paid, so this always counts, once per order, even if the hold ran out.
+            const key = "order:" + orderId;
+            if (!(await this.storage.get(key))) {
+                sold += quantity;
+                delete holds[orderId];
+                await this.storage.put({ [key]: quantity, sold, holds });
+            }
+            return Response.json({ sold, over: Math.max(0, sold - seats) });
+        }
+        return Response.json({ sold, held: held() });
+    }
+}
 
 export default {
     async fetch(request, env) {
@@ -182,8 +235,8 @@ export default {
                     const tickets = [];
                     for (const t of ev.tickets) {
                         const id = ev.id + ":" + t.id;
-                        const left = await seatsLeft(env, id, { capacity: t.capacity, sold: 0 });
-                        tickets.push({ ...t, sold: t.capacity - left, left });
+                        const { sold, held } = await seatCount(env, id);
+                        tickets.push({ ...t, sold, left: Math.max(0, t.capacity - sold - held) });
                     }
                     list.push({ ...ev, tickets });
                 }
@@ -217,8 +270,12 @@ export default {
                 const ev = await env.ORDERS_KV.get("EVENT:" + String(data.id || ""), "json");
                 if (!ev) return json({ success: false, error: "That event no longer exists." }, 404);
                 for (const t of ev.tickets) {
-                    if (Number(await env.ORDERS_KV.get("SEATS_SOLD:" + ev.id + ":" + t.id)) > 0) {
+                    const { sold, held } = await seatCount(env, ev.id + ":" + t.id);
+                    if (sold > 0) {
                         return json({ success: false, error: "Tickets have been sold for this event, so it can't be deleted. Hide it instead." }, 409);
+                    }
+                    if (held > 0) {
+                        return json({ success: false, error: "Someone is paying for a ticket right now. Hide the event, or try again in 10 minutes." }, 409);
                     }
                 }
                 await env.ORDERS_KV.delete("EVENT:" + ev.id);
@@ -509,12 +566,19 @@ export default {
                         `Refused a new prompt to ${phone}: one is still waiting` + (lock && lock.orderId !== orderId ? ` (order ${lock.orderId})` : ""));
                     return json({ success: false, code: "PROMPT_PENDING", pendingOrderId: (lock && lock.orderId) || orderId, error: busy }, 409);
                 }
+                // Keep the seats for this buyer before asking for money.
+                const seatProblem = await holdSeats(env, order);
+                if (seatProblem) {
+                    await logEvent(env, orderId, "seats_refused", "customer " + ip, seatProblem);
+                    return json({ success: false, code: "SOLD_OUT", error: seatProblem }, 409);
+                }
                 await env.ORDERS_KV.put("PROMPT_PENDING:" + phone, JSON.stringify({ orderId, at: Date.now() }), { expirationTtl: 120 });
 
                 const base = mpesaBase(env);
                 const token = await getToken(env);
                 if (!token) {
                     await env.ORDERS_KV.delete("PROMPT_PENDING:" + phone);
+                    await releaseSeats(env, order);
                     await logEvent(env, orderId, "prompt_failed", "worker", "Could not obtain M-Pesa access token");
                     return json({ success: false, error: "M-Pesa is not responding right now. Please try again in a few minutes." }, 502);
                 }
@@ -540,7 +604,10 @@ export default {
                 if (!stk.data) {
                     // 4xx: Safaricom refused, so no prompt was sent and the phone may try again straight away.
                     // Anything else is unclear: keep the one-minute wait, in case a prompt did go out.
-                    if (stk.status >= 400 && stk.status < 500) await env.ORDERS_KV.delete("PROMPT_PENDING:" + phone);
+                    if (stk.status >= 400 && stk.status < 500) {
+                        await env.ORDERS_KV.delete("PROMPT_PENDING:" + phone);
+                        await releaseSeats(env, order);
+                    }
                     await logEvent(env, orderId, "prompt_unclear", "mpesa", `Safaricom did not send a proper reply (status ${stk.status || "none"})`, stk.text);
                     return json({ success: false, code: "MPESA_UNAVAILABLE", error: "M-Pesa is not responding right now. If a payment prompt appears on your phone, cancel it. Then try again in a few minutes." }, 503);
                 }
@@ -548,6 +615,7 @@ export default {
                 console.log("STK_RESPONSE", JSON.stringify({ orderId, code: stkData.ResponseCode }));
                 if (!stk.ok || stkData.ResponseCode !== "0") {
                     await env.ORDERS_KV.delete("PROMPT_PENDING:" + phone);
+                    await releaseSeats(env, order);
                     await logEvent(env, orderId, "prompt_failed", "mpesa", stkData.errorMessage || stkData.ResponseDescription || "STK push refused", JSON.stringify(stkData));
                     return json({ success: false, error: "M-Pesa could not send the payment prompt. Check the number and try again." }, 502);
                 }
@@ -794,13 +862,7 @@ async function markPaid(env, orderId, d, origin) {
     await logEvent(env, orderId, "paid", src, `KES ${d.paidAmount ?? payment.amount}, receipt ${d.receipt || "pending"}, phone ${d.paidPhone ?? payment.phone}`);
     if (ticket) await logEvent(env, orderId, "ticket_created", "worker", `${ticket.number} for ${ticket.quantity} ${ticket.quantity === 1 ? "person" : "people"}`);
 
-    for (const item of order.items) {
-        if (isTicketLine(item)) {
-            const key = "SEATS_SOLD:" + item.id;
-            const n = Number(await env.ORDERS_KV.get(key)) || 0;
-            await env.ORDERS_KV.put(key, String(n + item.quantity));
-        }
-    }
+    await sellSeats(env, order);
 
     if (order.kind === "fees" && order.meta && order.meta.adm) {
         const key = "FEEPAID:" + order.meta.adm;
@@ -841,6 +903,7 @@ async function markFailed(env, orderId, resultCode, resultDescription, checkoutR
     order.paymentStatus = "FAILED"; order.status = "payment_failed"; order.updatedAt = now;
     await env.ORDERS_KV.put("ORDER_PAYMENT:" + orderId, JSON.stringify(payment));
     await env.ORDERS_KV.put("ORDER:" + orderId, JSON.stringify(order));
+    await releaseSeats(env, order);
     await logEvent(env, orderId, "payment_failed", src || "worker", `Result ${resultCode}: ${resultDescription}`);
     return { order, payment };
 }
@@ -947,14 +1010,14 @@ async function checkEvent(env, d, existing) {
         let tid = existing && t.id && existing.tickets.some(x => x.id === t.id) ? String(t.id) : slugify(name) || "ticket";
         while (used.has(tid)) tid += "-2";
         used.add(tid);
-        const sold = Number(await env.ORDERS_KV.get("SEATS_SOLD:" + id + ":" + tid)) || 0;
+        const { sold } = await seatCount(env, id + ":" + tid);
         if (capacity < sold) return { error: `${name}: ${sold} seats are already sold, so seats can't be fewer than ${sold}.` };
         tickets.push({ id: tid, name, price, capacity, note: text(t && t.note, 80) });
     }
     if (existing) {
         for (const old of existing.tickets) {
             if (used.has(old.id)) continue;
-            if (Number(await env.ORDERS_KV.get("SEATS_SOLD:" + id + ":" + old.id)) > 0) {
+            if ((await seatCount(env, id + ":" + old.id)).sold > 0) {
                 return { error: `${old.name} has sold tickets, so it can't be removed. Set its seats to what has sold instead.` };
             }
         }
@@ -965,9 +1028,84 @@ async function checkEvent(env, d, existing) {
         active: d.active !== false, createdAt: existing ? existing.createdAt : now, updatedAt: now } };
 }
 
+/* ---------- Seats ---------- */
+
 async function seatsLeft(env, id, entry) {
-    const extra = Number(await env.ORDERS_KV.get("SEATS_SOLD:" + id)) || 0;
-    return Math.max(0, entry.capacity - (entry.sold || 0) - extra);
+    const { sold, held } = await seatCount(env, id);
+    return Math.max(0, entry.capacity - (entry.sold || 0) - sold - held);
+}
+
+const soldInKv = async (env, id) => Number(await env.ORDERS_KV.get("SEATS_SOLD:" + id)) || 0;
+
+// sold: paid here (not counting the catalogue's starting count). held: someone is paying right now.
+async function seatCount(env, id) {
+    if (!env.SEAT_GUARD) return { sold: await soldInKv(env, id), held: 0 };
+    return askSeatGuard(env, id, { action: "count" });
+}
+
+async function askSeatGuard(env, id, message) {
+    const guard = env.SEAT_GUARD.get(env.SEAT_GUARD.idFromName(id));
+    const res = await guard.fetch("https://seat-guard/", {
+        method: "POST", body: JSON.stringify({ ...message, soldBefore: await soldInKv(env, id) })
+    });
+    if (!res.ok) throw new Error("SeatGuard answered " + res.status);
+    return res.json();
+}
+
+// Holds every ticket in the order, or none. Returns the reason when it can't, otherwise null.
+async function holdSeats(env, order) {
+    const lines = order.items.filter(isTicketLine);
+    if (!lines.length) return null;
+    if (!env.SEAT_GUARD) { console.warn("SEAT_GUARD is missing: seats are not held. Deploy with wrangler.toml."); return null; }
+    const catalogue = await fullCatalogue(env);
+    let problem = null;
+    for (const item of lines) {
+        const entry = Object.prototype.hasOwnProperty.call(catalogue, item.id) ? catalogue[item.id] : null;
+        if (!entry || entry.active === false || entry.capacity === undefined) { problem = `${item.name} is no longer available.`; break; }
+        const r = await askSeatGuard(env, item.id, { action: "hold", orderId: order.id, quantity: item.quantity,
+            seats: entry.capacity - (entry.sold || 0) });
+        if (!r.ok) { problem = r.left > 0 ? `Only ${r.left} seat(s) left for ${item.name}.` : `${item.name} is sold out.`; break; }
+    }
+    if (problem) await releaseSeats(env, order);
+    return problem;
+}
+
+// If this fails, the hold simply runs out after HOLD_MS.
+async function releaseSeats(env, order) {
+    if (!env.SEAT_GUARD) return;
+    for (const item of order.items.filter(isTicketLine)) {
+        try { await askSeatGuard(env, item.id, { action: "release", orderId: order.id }); }
+        catch (error) { console.error("SEAT_RELEASE_ERROR", error.message); }
+    }
+}
+
+// Counts paid seats. A problem here must never stop the buyer's ticket from being sent.
+async function sellSeats(env, order) {
+    const lines = order.items.filter(isTicketLine);
+    if (!lines.length) return;
+    const catalogue = await fullCatalogue(env).catch(() => CATALOGUE);
+    for (const item of lines) {
+        try {
+            const key = "SEATS_SOLD:" + item.id;
+            if (!env.SEAT_GUARD) {
+                await env.ORDERS_KV.put(key, String(await soldInKv(env, item.id) + item.quantity));
+                continue;
+            }
+            const entry = catalogue[item.id];
+            const r = await askSeatGuard(env, item.id, { action: "sell", orderId: order.id, quantity: item.quantity,
+                seats: entry ? entry.capacity - (entry.sold || 0) : Number.MAX_SAFE_INTEGER });
+            // A copy of the count, in case an earlier version of this Worker is put back.
+            await env.ORDERS_KV.put(key, String(r.sold)).catch(error => console.warn("SEAT_COPY_SKIPPED", error.message));
+            if (r.over > 0) {
+                await logEvent(env, order.id, "oversold", "worker", `${item.name}: ${r.over} more sold than there are seats (paid after the hold ran out)`);
+                await notifyOwnerEmail(env, `Oversold - ${item.name}`,
+                    `Order ${order.id} was paid after its seats were given to someone else.\n${item.name} is now ${r.over} seat(s) over. Add a seat or refund the buyer.`);
+            }
+        } catch (error) {
+            console.error("SEAT_COUNT_ERROR", error.message);
+            await logEvent(env, order.id, "seat_count_failed", "worker", `${item.quantity} x ${item.name} was paid but not counted: ${error.message}`);
+        }
+    }
 }
 
 
@@ -1117,8 +1255,7 @@ async function adminSummary(env) {
     const tickets = [];
     for (const [id, e] of Object.entries(await fullCatalogue(env))) {
         if (e.capacity === undefined) continue;
-        const extra = Number(await env.ORDERS_KV.get("SEATS_SOLD:" + id)) || 0;
-        const sold = (e.sold || 0) + extra;
+        const sold = (e.sold || 0) + (await seatCount(env, id)).sold;
         tickets.push({ id, name: e.name, price: e.price, capacity: e.capacity, sold, left: Math.max(0, e.capacity - sold) });
     }
 
