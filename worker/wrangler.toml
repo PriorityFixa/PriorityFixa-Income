@@ -2,6 +2,9 @@ name = "priorityfixa-income-api"
 main = "index.js"
 compatibility_date = "2026-08-22"
 
+# Keep the settings made in the Cloudflare dashboard (MPESA_BASE_URL, ALLOWED_ORIGIN...) when deploying.
+keep_vars = true
+
 [[kv_namespaces]]
 binding = "ORDERS_KV"
 id = "36880d658e9740679958f7dc4b53d1bf"
@@ -9,3 +12,12 @@ id = "36880d658e9740679958f7dc4b53d1bf"
 [[kv_namespaces]]
 binding = "PAYMENTS_KV"
 id = "505eeace17b84b01ad513d22768b9e78"
+
+# Counts event seats one buyer at a time. Cloudflare creates this on the next deploy.
+[[durable_objects.bindings]]
+name = "SEAT_GUARD"
+class_name = "SeatGuard"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SeatGuard"]
