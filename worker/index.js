@@ -84,11 +84,11 @@ const CATALOGUE = {
     "stall-crushers": { name: "Crushers", price: 50 },
 
     // Grow: events
-    "evt-leadership-summit-2027:early":    { name: "Leadership Summit - Early bird", price: 10,  capacity: 50,  sold: 50 },
-    "evt-leadership-summit-2027:standard": { name: "Leadership Summit - Standard",   price: 10,  capacity: 200, sold: 143 },
-    "evt-leadership-summit-2027:vip":      { name: "Leadership Summit - VIP",        price: 10,  capacity: 30,  sold: 22 },
-    "evt-team-retreat-2027:single":        { name: "Team Retreat - Single seat",     price: 10, capacity: 40,  sold: 31 },
-    "evt-team-retreat-2027:team":          { name: "Team Retreat - Team of five",    price: 10, capacity: 8,   sold: 3 }
+    "evt-leadership-summit-2027:early":    { name: "Leadership Summit - Early bird", price: 1000,  capacity: 50,  sold: 50 },
+    "evt-leadership-summit-2027:standard": { name: "Leadership Summit - Standard",   price: 1500,  capacity: 200, sold: 143 },
+    "evt-leadership-summit-2027:vip":      { name: "Leadership Summit - VIP",        price: 3500,  capacity: 30,  sold: 22 },
+    "evt-team-retreat-2027:single":        { name: "Team Retreat - Single seat",     price: 4500, capacity: 40,  sold: 31 },
+    "evt-team-retreat-2027:team":          { name: "Team Retreat - Team of five",    price: 20000, capacity: 8,   sold: 3 }
 };
 
 /* ---------- Delivery areas and fees. EDIT to match your deliveries. ----------
